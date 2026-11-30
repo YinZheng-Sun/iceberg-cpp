@@ -40,9 +40,7 @@
 #include "iceberg/arrow/arrow_io_internal.h"
 #include "iceberg/arrow/arrow_status_internal.h"
 #include "iceberg/arrow/metadata_column_util_internal.h"
-#include "iceberg/arrow_c_data_guard_internal.h"
 #include "iceberg/expression/binder.h"
-#include "iceberg/nanoarrow_status_internal.h"
 #include "iceberg/parquet/parquet_data_util_internal.h"
 #include "iceberg/parquet/parquet_dictionary_row_group_filter_internal.h"
 #include "iceberg/parquet/parquet_metrics_row_group_filter_internal.h"
@@ -85,38 +83,65 @@ Result<SchemaProjection> BuildProjection(::parquet::arrow::FileReader* reader,
   return projection;
 }
 
-// Follow the same projected indices as ProjectRecordBatch so renamed and reordered
-// fields inherit their physical string width. Synthesized fields keep their defaults.
-Status PreserveStringOffsets(const std::vector<FieldProjection>& projections,
-                             const ::arrow::FieldVector& source, ArrowSchema* output) {
-  ICEBERG_PRECHECK(std::cmp_equal(projections.size(), output->n_children),
+Result<::arrow::FieldVector> AlignFieldsToReader(
+    const ::arrow::FieldVector& output, const ::arrow::FieldVector& reader,
+    const std::vector<FieldProjection>& projections);
+
+Result<std::shared_ptr<::arrow::DataType>> AlignTypeToReader(
+    const std::shared_ptr<::arrow::DataType>& output,
+    const std::shared_ptr<::arrow::DataType>& reader,
+    const std::vector<FieldProjection>& children) {
+  switch (output->id()) {
+    case ::arrow::Type::STRING:
+      return reader->id() == ::arrow::Type::LARGE_STRING ? reader : output;
+    case ::arrow::Type::STRUCT: {
+      ICEBERG_ASSIGN_OR_RAISE(
+          auto fields, AlignFieldsToReader(output->fields(), reader->fields(), children));
+      return ::arrow::struct_(std::move(fields));
+    }
+    case ::arrow::Type::LIST:
+    case ::arrow::Type::LARGE_LIST: {
+      ICEBERG_ASSIGN_OR_RAISE(
+          auto fields, AlignFieldsToReader(output->fields(), reader->fields(), children));
+      return output->id() == ::arrow::Type::LIST ? ::arrow::list(fields.front())
+                                                 : ::arrow::large_list(fields.front());
+    }
+    case ::arrow::Type::MAP: {
+      const auto& map = static_cast<const ::arrow::MapType&>(*output);
+      ICEBERG_ASSIGN_OR_RAISE(
+          auto entries,
+          AlignTypeToReader(map.value_type(), reader->field(0)->type(), children));
+      return std::make_shared<::arrow::MapType>(map.value_field()->WithType(entries),
+                                                map.keys_sorted());
+    }
+    default:
+      return output;
+  }
+}
+
+// Use the field-ID projection so renamed and reordered fields retain their offsets.
+Result<::arrow::FieldVector> AlignFieldsToReader(
+    const ::arrow::FieldVector& output, const ::arrow::FieldVector& reader,
+    const std::vector<FieldProjection>& projections) {
+  ICEBERG_PRECHECK(projections.size() == output.size(),
                    "Parquet projection does not match the output field count");
+  auto aligned = output;
   for (size_t i = 0; i < projections.size(); ++i) {
     const auto& projection = projections[i];
-    if (projection.kind != FieldProjection::Kind::kProjected) {
-      continue;
-    }
-    auto source_index = std::get<size_t>(projection.from);
-    ICEBERG_PRECHECK(source_index < source.size(),
-                     "Projected field index {} exceeds the Parquet field count {}",
-                     source_index, source.size());
-    const auto& type = source[source_index]->type();
-    auto* field = output->children[i];
-    if (type->id() == ::arrow::Type::LARGE_STRING) {
-      ICEBERG_NANOARROW_RETURN_UNEXPECTED(
-          ArrowSchemaSetType(field, NANOARROW_TYPE_LARGE_STRING));
-    } else if (!projection.children.empty()) {
-      // Arrow wraps map keys and values in an entries struct.
-      if (type->id() == ::arrow::Type::MAP) {
-        ICEBERG_RETURN_UNEXPECTED(PreserveStringOffsets(
-            projection.children, type->field(0)->type()->fields(), field->children[0]));
-      } else {
-        ICEBERG_RETURN_UNEXPECTED(
-            PreserveStringOffsets(projection.children, type->fields(), field));
+    if (projection.kind == FieldProjection::Kind::kProjected) {
+      auto index = std::get<size_t>(projection.from);
+      ICEBERG_PRECHECK(index < reader.size(),
+                       "Projected field index {} exceeds the Parquet field count {}",
+                       index, reader.size());
+      ICEBERG_ASSIGN_OR_RAISE(auto type,
+                              AlignTypeToReader(output[i]->type(), reader[index]->type(),
+                                                projection.children));
+      if (type != output[i]->type()) {
+        aligned[i] = output[i]->WithType(std::move(type));
       }
     }
   }
-  return {};
+  return aligned;
 }
 
 // Stored ARROW:schema metadata can override ArrowReaderProperties::set_list_type().
@@ -381,19 +406,21 @@ class ParquetReader::Impl {
     ArrowSchema arrow_schema;
     ICEBERG_RETURN_UNEXPECTED(
         ToArrowSchema(*read_schema_, &arrow_schema, use_large_list_));
-    internal::ArrowSchemaGuard schema_guard(&arrow_schema);
-    ICEBERG_RETURN_UNEXPECTED(PreserveStringOffsets(
-        projection_.fields, context->record_batch_reader_->schema()->fields(),
-        &arrow_schema));
-    ICEBERG_ARROW_ASSIGN_OR_RETURN(context->output_arrow_schema_,
+    ICEBERG_ARROW_ASSIGN_OR_RETURN(auto output_schema,
                                    ::arrow::ImportSchema(&arrow_schema));
+    const auto reader_schema = context->record_batch_reader_->schema();
 
     // Validate only the fields selected from the file. Missing fields are built with
     // the configured type by ProjectRecordBatch using output_arrow_schema_.
-    for (const auto& field : context->record_batch_reader_->schema()->fields()) {
+    for (const auto& field : reader_schema->fields()) {
       ICEBERG_RETURN_UNEXPECTED(
           ValidateListTypes(*field, use_large_list_, field->name()));
     }
+    ICEBERG_ASSIGN_OR_RAISE(
+        auto fields, AlignFieldsToReader(output_schema->fields(), reader_schema->fields(),
+                                         projection_.fields));
+    context->output_arrow_schema_ =
+        ::arrow::schema(std::move(fields), output_schema->metadata());
     context_ = std::move(context);
     return {};
   }

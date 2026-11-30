@@ -805,6 +805,34 @@ TEST_F(ParquetReaderTest, PreserveStoredStringOffsetWidths) {
       R"([["first","a",["x",null]],[null,"b",[]],["","c",null],["\u96ea","d",["y"]]])"));
 }
 
+TEST_F(ParquetReaderTest, PreserveStoredMapValueStringOffsets) {
+  auto field = [](int id, std::string name, std::shared_ptr<::arrow::DataType> type,
+                  bool nullable) {
+    return ::arrow::field(
+        std::move(name), std::move(type), nullable,
+        ::arrow::key_value_metadata({"PARQUET:field_id"}, {std::to_string(id)}));
+  };
+  auto entries =
+      std::make_shared<::arrow::MapType>(field(2, "key", ::arrow::utf8(), false),
+                                         field(3, "value", ::arrow::large_utf8(), true));
+  const std::string json = R"([[[["a","first"],["b",null]]],[[]],[null]])";
+  ASSERT_NO_FATAL_FAILURE(CreateParquetFileWithArrowSchema(
+      ::arrow::struct_({field(1, "labels", entries, true)}), json));
+  auto projection = std::make_shared<Schema>(std::vector<SchemaField>{
+      SchemaField::MakeOptional(1, "labels",
+                                map(SchemaField::MakeRequired(2, "key", string()),
+                                    SchemaField::MakeOptional(3, "value", string())))});
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto reader,
+      ReaderFactoryRegistry::Open(
+          FileFormatType::kParquet,
+          {.path = temp_parquet_file_, .io = file_io_, .projection = projection}));
+  ICEBERG_UNWRAP_OR_FAIL(auto c_schema, reader->Schema());
+  auto schema = ::arrow::ImportSchema(&c_schema).ValueOrDie();
+  ASSERT_TRUE(schema->field(0)->type()->Equals(entries));
+  ASSERT_NO_FATAL_FAILURE(VerifyNextBatch(*reader, json));
+}
+
 TEST_F(ParquetReaderTest, ReadReorderedFieldsWithNulls) {
   CreateSimpleParquetFile();
 
