@@ -32,6 +32,7 @@
 #include "iceberg/metrics.h"
 #include "iceberg/metrics_config.h"
 #include "iceberg/result.h"
+#include "iceberg/table_properties.h"
 #include "iceberg/type_fwd.h"
 #include "iceberg/util/config.h"
 
@@ -60,6 +61,17 @@ class ICEBERG_EXPORT WriterProperties : public ConfigBase<WriterProperties> {
                                                        "zstd"};
   inline static Entry<std::string> kParquetCompressionLevel{
       "write.parquet.compression-level", ""};
+  /// Target encoded size of a Parquet row group, in bytes.
+  inline static Entry<int32_t> kParquetRowGroupSizeBytes{
+      TableProperties::kParquetRowGroupSizeBytes.key(),
+      TableProperties::kParquetRowGroupSizeBytes.value()};
+  /// Bounds on the number of rows between row group size checks.
+  inline static Entry<int32_t> kParquetRowGroupCheckMinRecordCount{
+      TableProperties::kParquetRowGroupCheckMinRecordCount.key(),
+      TableProperties::kParquetRowGroupCheckMinRecordCount.value()};
+  inline static Entry<int32_t> kParquetRowGroupCheckMaxRecordCount{
+      TableProperties::kParquetRowGroupCheckMaxRecordCount.key(),
+      TableProperties::kParquetRowGroupCheckMaxRecordCount.value()};
   /// \brief Maximum number of rows in each Parquet row group.
   inline static Entry<int64_t> kParquetMaxRowGroupRows{"write.parquet.max-row-group-rows",
                                                        1024 * 1024};
@@ -112,7 +124,8 @@ class ICEBERG_EXPORT Writer {
   virtual Result<Metrics> metrics() = 0;
 
   /// \brief Get the file length.
-  /// This can be called while the writer is still open or after the file is closed.
+  /// An open writer may estimate buffered bytes. After Close() this is the
+  /// final file size, including any footer.
   virtual Result<int64_t> length() = 0;
 
   /// \brief Returns a list of recommended split locations, if applicable, empty

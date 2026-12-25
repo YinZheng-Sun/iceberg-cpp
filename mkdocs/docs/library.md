@@ -66,6 +66,24 @@ separate from the Arrow C++ integration under `arrow/`.
 Public headers are installed with their existing `iceberg/...` include paths.
 Headers whose names contain `internal` are not installed.
 
+## Sizing Parquet row groups
+
+Use the following positive integer properties in `DataWriterOptions::properties`
+or set the corresponding entries in `WriterProperties`.
+
+| Property | Default | Effect |
+| --- | ---: | --- |
+| `write.parquet.row-group-size-bytes` | 128 MiB | Target encoded size of a Parquet row group |
+| `write.parquet.max-row-group-rows` | 1,048,576 | Hard row limit per group |
+| `write.parquet.row-group-check-min-record-count` | 100 | Minimum rows between size checks |
+| `write.parquet.row-group-check-max-record-count` | 10,000 | Maximum rows between size checks |
+
+The writer estimates the size of buffered pages and values before compression
+finishes. It checks more frequently as the group approaches the target and
+can split a single Arrow batch across multiple groups. Large rows can take
+a group above the byte target. Lowering the minimum check interval can
+reduce overshoot for wide rows.
+
 ## Runtime registration
 
 The core library defines registries for optional file readers, writers, and

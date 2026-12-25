@@ -18,9 +18,11 @@
  */
 
 #include <array>
+#include <cstddef>
 #include <format>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1932,6 +1934,28 @@ class ParquetReadWrite : public ::testing::Test {
   static void SetUpTestSuite() { parquet::RegisterAll(); }
 };
 
+TEST_F(ParquetReadWrite, OpenLengthIncludesBufferedRowGroup) {
+  auto schema = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeRequired(1, "id", int32())});
+  std::shared_ptr<FileIO> io = arrow::ArrowFileSystemFileIO::MakeMockFileIO();
+  ICEBERG_UNWRAP_OR_FAIL(auto writer,
+                         WriterFactoryRegistry::Open(
+                             FileFormatType::kParquet,
+                             {.path = "length.parquet", .schema = schema, .io = io}));
+  ICEBERG_UNWRAP_OR_FAIL(auto header, writer->length());
+  auto type = ::arrow::struct_({::arrow::field("id", ::arrow::int32(), false)});
+  auto input = ::arrow::json::ArrayFromJSONString(type, "[[1],[2],[3]]").ValueOrDie();
+  ArrowArray batch{};
+  ASSERT_TRUE(::arrow::ExportArray(*input, &batch).ok());
+  ASSERT_THAT(writer->Write(&batch), IsOk());
+  ICEBERG_UNWRAP_OR_FAIL(auto estimate, writer->length());
+  EXPECT_GT(estimate, header);
+  ASSERT_THAT(writer->Close(), IsOk());
+  ICEBERG_UNWRAP_OR_FAIL(auto file, io->NewInputFile("length.parquet"));
+  ICEBERG_UNWRAP_OR_FAIL(auto size, file->Size());
+  EXPECT_THAT(writer->length(), HasValue(::testing::Eq(size)));
+}
+
 TEST_F(ParquetReadWrite, EmptyStruct) {
   auto schema =
       std::make_shared<Schema>(std::vector<SchemaField>{SchemaField::MakeRequired(
@@ -1950,6 +1974,247 @@ TEST_F(ParquetReadWrite, EmptyStruct) {
 
   ASSERT_THAT(WriteArray(array, {.path = basePath, .schema = schema, .io = file_io}),
               IsError(ErrorKind::kNotImplemented));
+}
+
+TEST_F(ParquetReadWrite, RowGroupByteTargetIsIndependentOfInputBatchSize) {
+  auto schema = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeOptional(1, "value", string())});
+  std::string json = "[";
+  for (int i = 0; i < 64; ++i) {
+    json += std::format("{}[\"{}{}\"]", i == 0 ? "" : ",", i, std::string(256, 'x'));
+  }
+  json += "]";
+  ArrowSchema c_schema;
+  ASSERT_THAT(ToArrowSchema(*schema, &c_schema), IsOk());
+  auto type = ::arrow::ImportType(&c_schema).ValueOrDie();
+  auto input = ::arrow::json::ArrayFromJSONString(type, json).ValueOrDie();
+
+  auto records = ::arrow::RecordBatch::FromStructArray(input).ValueOrDie();
+  std::shared_ptr<FileIO> io = arrow::ArrowFileSystemFileIO::MakeMockFileIO();
+  for (bool use_defaults : {true, false}) {
+    SCOPED_TRACE(use_defaults);
+    WriterProperties props;
+    props.Set(WriterProperties::kParquetRowGroupSizeBytes, 2048);
+    if (!use_defaults) {
+      props.Set(WriterProperties::kParquetRowGroupCheckMinRecordCount, 2);
+      props.Set(WriterProperties::kParquetRowGroupCheckMaxRecordCount, 8);
+    }
+    std::vector<int64_t> expected_group_rows;
+    for (int batch_size : {64, 1}) {
+      SCOPED_TRACE(batch_size);
+      const auto path =
+          std::format("byte-target-{}-{}.parquet", use_defaults, batch_size);
+      ICEBERG_UNWRAP_OR_FAIL(
+          auto writer,
+          WriterFactoryRegistry::Open(
+              FileFormatType::kParquet,
+              {.path = path, .schema = schema, .io = io, .properties = props}));
+      for (int offset = 0; offset < input->length(); offset += batch_size) {
+        ArrowArray batch;
+        ASSERT_TRUE(
+            ::arrow::ExportRecordBatch(*records->Slice(offset, batch_size), &batch).ok());
+        ASSERT_THAT(writer->Write(&batch), IsOk());
+      }
+      ArrowArray empty;
+      ASSERT_TRUE(::arrow::ExportRecordBatch(*records->Slice(0, 0), &empty).ok());
+      ASSERT_THAT(writer->Write(&empty), IsOk());
+      ASSERT_THAT(writer->Close(), IsOk());
+
+      ICEBERG_UNWRAP_OR_FAIL(auto file, arrow::OpenArrowInputStream(io, path));
+      auto metadata = ::parquet::ReadMetaData(file);
+      if (use_defaults) {
+        // The first size check is at 100 rows.
+        ASSERT_EQ(metadata->num_row_groups(), 1);
+      } else {
+        ASSERT_GT(metadata->num_row_groups(), 1);
+        ASSERT_LT(metadata->num_row_groups(), input->length());
+      }
+      std::vector<int64_t> group_rows;
+      for (int i = 0; i < metadata->num_row_groups(); ++i) {
+        auto rows = metadata->RowGroup(i)->num_rows();
+        EXPECT_GT(rows, 0);
+        group_rows.push_back(rows);
+      }
+      if (expected_group_rows.empty()) {
+        expected_group_rows = group_rows;
+      } else {
+        EXPECT_EQ(group_rows, expected_group_rows);
+      }
+      auto reader =
+          ::parquet::arrow::OpenFile(file, ::arrow::default_memory_pool()).ValueOrDie();
+      auto table = reader->ReadTable().ValueOrDie();
+      auto actual =
+          table->CombineChunksToBatch().ValueOrDie()->ToStructArray().ValueOrDie();
+      EXPECT_TRUE(actual->Equals(*input));
+    }
+  }
+}
+
+TEST_F(ParquetReadWrite, FlushesWithinTwoAverageRowsOfByteTarget) {
+  auto schema = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeRequired(1, "value", int32())});
+  ArrowSchema c_schema;
+  ASSERT_THAT(ToArrowSchema(*schema, &c_schema), IsOk());
+  auto type = ::arrow::ImportType(&c_schema).ValueOrDie();
+  auto input =
+      ::arrow::json::ArrayFromJSONString(type, "[[1],[2],[3],[4],[5]]").ValueOrDie();
+  auto records = ::arrow::RecordBatch::FromStructArray(input).ValueOrDie();
+  std::shared_ptr<FileIO> io = arrow::ArrowFileSystemFileIO::MakeMockFileIO();
+
+  // Measure the actual four-row buffer so this tests the Java threshold
+  // independently of Arrow's encoding and buffer estimates.
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto probe,
+      WriterFactoryRegistry::Open(FileFormatType::kParquet,
+                                  {.path = "probe.parquet", .schema = schema, .io = io}));
+  ICEBERG_UNWRAP_OR_FAIL(auto header_bytes, probe->length());
+  ArrowArray first_four;
+  ASSERT_TRUE(::arrow::ExportRecordBatch(*records->Slice(0, 4), &first_four).ok());
+  ASSERT_THAT(probe->Write(&first_four), IsOk());
+  ICEBERG_UNWRAP_OR_FAIL(auto open_bytes, probe->length());
+  ASSERT_THAT(probe->Close(), IsOk());
+  const int64_t bytes = open_bytes - header_bytes;
+  ASSERT_GT(bytes, 2);
+  const int64_t boundary = bytes + (bytes + 1) / 2;
+  for (auto target : {boundary - 1, boundary}) {
+    const auto path = std::format("threshold-{}.parquet", target);
+    auto props = WriterProperties::FromMap(
+        {{"write.parquet.row-group-size-bytes", std::to_string(target)},
+         {"write.parquet.row-group-check-min-record-count", "4"}});
+    ICEBERG_UNWRAP_OR_FAIL(
+        auto writer,
+        WriterFactoryRegistry::Open(
+            FileFormatType::kParquet,
+            {.path = path, .schema = schema, .io = io, .properties = props}));
+    ArrowArray batch;
+    ASSERT_TRUE(::arrow::ExportRecordBatch(*records, &batch).ok());
+    ASSERT_THAT(writer->Write(&batch), IsOk());
+    ASSERT_THAT(writer->Close(), IsOk());
+    ICEBERG_UNWRAP_OR_FAIL(auto file, arrow::OpenArrowInputStream(io, path));
+    auto metadata = ::parquet::ReadMetaData(file);
+    EXPECT_EQ(metadata->num_row_groups(), target < boundary ? 2 : 1);
+    EXPECT_EQ(metadata->RowGroup(0)->num_rows(), target < boundary ? 4 : 5);
+  }
+}
+
+// Fill a narrow group to its row limit, then switch to rows wider than the byte
+// target so each subsequent group flushes at its first scheduled check.
+TEST_F(ParquetReadWrite, SeedsSizeCheckFromPreviousGroupRowCount) {
+  auto schema = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeOptional(1, "value", string())});
+  ArrowSchema c_schema;
+  ASSERT_THAT(ToArrowSchema(*schema, &c_schema), IsOk());
+  auto type = ::arrow::ImportType(&c_schema).ValueOrDie();
+  std::string json = "[";
+  for (int i = 0; i < 27; ++i) {
+    json += std::format("{}[\"{}{}\"]", i == 0 ? "" : ",", i,
+                        i < 16 ? std::string{} : std::string(4096, 'x'));
+  }
+  auto input = ::arrow::json::ArrayFromJSONString(type, json + "]").ValueOrDie();
+  std::shared_ptr<FileIO> io = arrow::ArrowFileSystemFileIO::MakeMockFileIO();
+  auto props = WriterProperties::FromMap({
+      {"write.parquet.row-group-size-bytes", "2048"},
+      {"write.parquet.max-row-group-rows", "16"},
+      {"write.parquet.row-group-check-min-record-count", "2"},
+      {"write.parquet.row-group-check-max-record-count", "6"},
+  });
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto writer,
+      WriterFactoryRegistry::Open(
+          FileFormatType::kParquet,
+          {.path = "seed.parquet", .schema = schema, .io = io, .properties = props}));
+  ArrowArray batch;
+  ASSERT_TRUE(::arrow::ExportArray(*input, &batch).ok());
+  ASSERT_THAT(writer->Write(&batch), IsOk());
+  ASSERT_THAT(writer->Close(), IsOk());
+  ICEBERG_UNWRAP_OR_FAIL(auto file, arrow::OpenArrowInputStream(io, "seed.parquet"));
+  auto metadata = ::parquet::ReadMetaData(file);
+  std::vector<int64_t> group_rows;
+  for (int i = 0; i < metadata->num_row_groups(); ++i) {
+    group_rows.push_back(metadata->RowGroup(i)->num_rows());
+  }
+  EXPECT_THAT(group_rows, ::testing::ElementsAre(16, 6, 3, 2));
+}
+
+TEST_F(ParquetReadWrite, RejectsInvalidRowGroupSizeSettings) {
+  auto schema = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeRequired(1, "id", int32())});
+  for (const auto& [key, value] : std::vector<std::pair<std::string, std::string>>{
+           {"write.parquet.row-group-size-bytes", "0"},
+           {"write.parquet.row-group-size-bytes", "-1"},
+           {"write.parquet.row-group-size-bytes", "invalid"},
+           {"write.parquet.row-group-size-bytes", "2147483648"},
+           {"write.parquet.max-row-group-rows", "invalid"},
+           {"write.parquet.max-row-group-rows", "0"},
+           {"write.parquet.row-group-check-min-record-count", "0"},
+           {"write.parquet.row-group-check-max-record-count", "-1"},
+           {"write.parquet.row-group-check-max-record-count", "99"}}) {
+    SCOPED_TRACE(key + "=" + value);
+    auto props = WriterProperties::FromMap({{key, value}});
+    auto result = WriterFactoryRegistry::Open(
+        FileFormatType::kParquet, {.path = "invalid-size.parquet",
+                                   .schema = schema,
+                                   .io = arrow::ArrowFileSystemFileIO::MakeMockFileIO(),
+                                   .properties = props});
+    EXPECT_THAT(result, IsError(ErrorKind::kInvalidArgument));
+  }
+}
+
+TEST_F(ParquetReadWrite, RowGroupFlushFailurePersistsThroughClose) {
+  class FailAfterHeader : public PositionOutputStream {
+   public:
+    Result<int64_t> Position() const override { return position_; }
+    Status Write(std::span<const std::byte> bytes) override {
+      if (position_ >= 4) {
+        return IOError("injected row group failure");
+      }
+      position_ += bytes.size();
+      return {};
+    }
+    Status Flush() override { return {}; }
+    Status Close() override { return {}; }
+
+   private:
+    int64_t position_ = 0;
+  };
+  class FailingFile : public test::StdOutputFile {
+   public:
+    using StdOutputFile::StdOutputFile;
+    Result<std::unique_ptr<PositionOutputStream>> CreateOrOverwrite() override {
+      return std::make_unique<FailAfterHeader>();
+    }
+  };
+  class FailingIO : public FileIO {
+   public:
+    Result<std::unique_ptr<OutputFile>> NewOutputFile(std::string path) override {
+      return std::make_unique<FailingFile>(std::move(path));
+    }
+  };
+
+  auto schema = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeRequired(1, "id", int32())});
+  WriterProperties props;
+  props.Set(WriterProperties::kParquetRowGroupSizeBytes, 1);
+  props.Set(WriterProperties::kParquetRowGroupCheckMinRecordCount, 1);
+  ICEBERG_UNWRAP_OR_FAIL(auto writer,
+                         WriterFactoryRegistry::Open(FileFormatType::kParquet,
+                                                     {.path = "fail.parquet",
+                                                      .schema = schema,
+                                                      .io = std::make_shared<FailingIO>(),
+                                                      .properties = props}));
+  auto type = ::arrow::struct_({::arrow::field("id", ::arrow::int32(), false)});
+  auto input = ::arrow::json::ArrayFromJSONString(type, "[[1],[2]]").ValueOrDie();
+  for (int i = 0; i < 2; ++i) {
+    ArrowArray batch{};
+    ASSERT_TRUE(::arrow::ExportArray(*input, &batch).ok());
+    EXPECT_THAT(writer->Write(&batch), HasErrorMessage("injected row group failure"));
+    EXPECT_EQ(batch.release, nullptr);
+  }
+  EXPECT_THAT(writer->Close(), HasErrorMessage("injected row group failure"));
+  EXPECT_THAT(writer->Close(), HasErrorMessage("injected row group failure"));
+  EXPECT_THAT(writer->metrics(), HasErrorMessage("injected row group failure"));
+  EXPECT_THAT(writer->length(), HasErrorMessage("injected row group failure"));
+  EXPECT_TRUE(writer->split_offsets().empty());
 }
 
 TEST_F(ParquetReadWrite, RejectsUnavailableCompressionCodec) {
