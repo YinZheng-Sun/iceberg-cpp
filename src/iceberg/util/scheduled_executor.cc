@@ -18,13 +18,13 @@
  */
 
 #include <condition_variable>
-#include <exception>
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <thread>
 #include <utility>
 
+#include "iceberg/util/error_util_internal.h"
 #include "iceberg/util/scheduled_executor_internal.h"
 
 namespace iceberg::internal {
@@ -149,14 +149,8 @@ class ScheduledExecutorState
       }
     } guard{*this};
 
-    Status status;
-    try {
-      status = executor_.Submit(std::move(task));
-    } catch (const std::exception& e) {
-      status = UnknownError("Executor::Submit threw: {}", e.what());
-    } catch (...) {
-      status = UnknownError("Executor::Submit threw a non-standard exception");
-    }
+    auto status = CatchExceptions("Executor::Submit threw",
+                                  [&] { return executor_.Submit(std::move(task)); });
     if (!on_submission.has_value()) {
       return;
     }

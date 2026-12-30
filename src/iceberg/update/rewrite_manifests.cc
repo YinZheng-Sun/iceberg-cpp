@@ -21,12 +21,10 @@
 
 #include <algorithm>
 #include <array>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
-#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -42,6 +40,7 @@
 #include "iceberg/table.h"  // IWYU pragma: keep
 #include "iceberg/table_metadata.h"
 #include "iceberg/transaction.h"
+#include "iceberg/util/error_util_internal.h"
 #include "iceberg/util/executor_util_internal.h"
 #include "iceberg/util/macros.h"
 
@@ -71,17 +70,6 @@ Result<int64_t> CountActiveFiles(Range&& manifests) {
     count += manifest.existing_files_count.value();
   }
   return count;
-}
-
-template <typename Fn>
-Status CatchStatus(std::string_view operation, Fn&& fn) {
-  try {
-    return std::forward<Fn>(fn)();
-  } catch (const std::exception& e) {
-    return ValidationFailed("{} threw: {}", operation, e.what());
-  } catch (...) {
-    return ValidationFailed("{} threw an unknown exception", operation);
-  }
 }
 
 Status FinishWithCloseStatus(Status rewrite_status, Status close_status) {
@@ -412,7 +400,8 @@ Result<std::unique_ptr<ManifestWriter>> RewriteManifests::NewManifestWriter(
 Status RewriteManifests::CloseWriters() {
   std::optional<Error> first_close_error;
   for (auto& [_, writer] : writers_) {
-    auto status = CatchStatus("Manifest writer close", [&] { return writer->Close(); });
+    auto status = internal::CatchExceptions<ErrorKind::kValidationFailed>(
+        "Manifest writer close threw", [&] { return writer->Close(); });
     if (!status.has_value() && !first_close_error) {
       first_close_error = status.error();
     }
@@ -473,7 +462,7 @@ Status RewriteManifests::PerformRewrite(std::span<const ManifestFile> current_ma
     return {};
   };
 
-  Status write_status = CatchStatus("Manifest rewrite", [&]() -> Status {
+  auto rewrite = [&]() -> Status {
     for (const auto& manifest : current_manifests) {
       if (deleted_manifests_.contains(manifest)) {
         continue;
@@ -493,7 +482,9 @@ Status RewriteManifests::PerformRewrite(std::span<const ManifestFile> current_ma
       }
     }
     return process_batch();
-  });
+  };
+  auto write_status = internal::CatchExceptions<ErrorKind::kValidationFailed>(
+      "Manifest rewrite threw", rewrite);
 
   // Close every writer before returning the first failure.
   auto status = FinishWithCloseStatus(std::move(write_status), CloseWriters());

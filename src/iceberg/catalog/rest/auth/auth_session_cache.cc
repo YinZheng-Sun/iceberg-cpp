@@ -18,12 +18,12 @@
  */
 
 #include <algorithm>
-#include <exception>
 #include <utility>
 
 #include "iceberg/catalog/rest/auth/auth_session_cache_internal.h"
 #include "iceberg/catalog/rest/auth/auth_session_internal.h"
 #include "iceberg/logging/log_macros.h"
+#include "iceberg/util/error_util_internal.h"
 #include "iceberg/util/macros.h"
 
 namespace iceberg::rest::auth::internal {
@@ -35,18 +35,6 @@ namespace {
 // continuously.
 constexpr auto kMinSweepInterval = std::chrono::seconds(1);
 constexpr auto kMaxSweepInterval = std::chrono::minutes(1);
-
-// The loader may call user-provided code such as an HttpClient, which can throw.
-// Turning exceptions into errors lets Get() always clean up the loading slot.
-Result<std::shared_ptr<AuthSession>> RunLoader(const AuthSessionCache::Loader& loader) {
-  try {
-    return loader();
-  } catch (const std::exception& e) {
-    return UnknownError("Auth session loader threw: {}", e.what());
-  } catch (...) {
-    return UnknownError("Auth session loader threw a non-standard exception");
-  }
-}
 
 }  // namespace
 
@@ -117,7 +105,8 @@ Result<std::shared_ptr<AuthSession>> AuthSessionCache::Get(const std::string& ke
 
   // Phase 2: Call loader (lock released)
   NotifyRemoved(removed);
-  auto result = RunLoader(loader);
+  // A throwing loader must still release the loading slot and wake waiters.
+  auto result = ::iceberg::internal::CatchExceptions("Auth session loader threw", loader);
   if (result.has_value() && result.value() == nullptr) {
     result = Invalid("Auth session loader returned a null session");
   }

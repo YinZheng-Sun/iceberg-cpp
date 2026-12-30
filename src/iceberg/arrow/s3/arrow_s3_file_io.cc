@@ -22,7 +22,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
-#include <exception>
 #include <format>
 #include <functional>
 #include <future>
@@ -52,6 +51,7 @@
 #include "iceberg/arrow/s3/s3_properties.h"
 #include "iceberg/logging/log_macros.h"
 #include "iceberg/logging/logger.h"
+#include "iceberg/util/error_util_internal.h"
 #include "iceberg/util/executor.h"
 #include "iceberg/util/macros.h"
 #include "iceberg/util/property_util.h"
@@ -73,17 +73,6 @@ struct DeleteTasks {
     }
   }
 };
-
-// Submit may throw instead of returning an error; both reject the worker.
-Status SubmitWorker(Executor& executor, ExecutorTask task) {
-  try {
-    return executor.Submit(std::move(task));
-  } catch (const std::exception& e) {
-    return IOError("Submit threw an exception: {}", e.what());
-  } catch (...) {
-    return IOError("Submit threw an unknown exception");
-  }
-}
 
 DeleteExecutorState delete_executor;
 
@@ -123,14 +112,8 @@ Status BulkDeleteFiles(std::span<const std::string> file_locations, Executor* ex
         return;
       }
       const auto& location = file_locations[index];
-      Status status;
-      try {
-        status = delete_file(location);
-      } catch (const std::exception& e) {
-        status = IOError("Delete threw an exception: {}", e.what());
-      } catch (...) {
-        status = IOError("Delete threw an unknown exception");
-      }
+      auto status = internal::CatchExceptions<ErrorKind::kIOError>(
+          "Delete threw an exception", [&] { return delete_file(location); });
       if (!status.has_value()) {
         failed.fetch_add(1, std::memory_order_relaxed);
         ICEBERG_LOG_WARN("Failed to delete {}: {}", location, status.error().message);
@@ -139,7 +122,7 @@ Status BulkDeleteFiles(std::span<const std::string> file_locations, Executor* ex
   };
 
   std::optional<Error> submission_error;
-  try {
+  auto execute = [&]() -> Status {
     if (executor == nullptr) {
       work();
     } else {
@@ -152,8 +135,10 @@ Status BulkDeleteFiles(std::span<const std::string> file_locations, Executor* ex
         // Submit may accept the task before failing.
         tasks.futures.push_back(task.get_future());
         ExecutorTask executor_task([task = std::move(task)]() mutable { task(); });
-        if (auto status = SubmitWorker(*executor, std::move(executor_task));
-            !status.has_value()) {
+        auto status = internal::CatchExceptions<ErrorKind::kIOError>(
+            "Submit threw an exception",
+            [&] { return executor->Submit(std::move(executor_task)); });
+        if (!status.has_value()) {
           submission_error = std::move(status.error());
           break;
         }
@@ -163,11 +148,10 @@ Status BulkDeleteFiles(std::span<const std::string> file_locations, Executor* ex
         tasks.futures[i].get();
       }
     }
-  } catch (const std::exception& e) {
-    return IOError("Bulk delete execution failed: {}", e.what());
-  } catch (...) {
-    return IOError("Bulk delete execution failed with an unknown exception");
-  }
+    return {};
+  };
+  ICEBERG_RETURN_UNEXPECTED(internal::CatchExceptions<ErrorKind::kIOError>(
+      "Bulk delete execution failed", execute));
   if (submission_error.has_value()) {
     if (failed > 0) {
       submission_error->message += std::format("; failed to delete {} of {} files",

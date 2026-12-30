@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -38,6 +37,7 @@
 #include "iceberg/catalog/rest/http_client.h"
 #include "iceberg/logging/log_macros.h"
 #include "iceberg/util/base64.h"
+#include "iceberg/util/error_util_internal.h"
 #include "iceberg/util/macros.h"
 #include "iceberg/util/retry_util.h"
 #include "iceberg/util/scheduled_executor_internal.h"
@@ -316,7 +316,7 @@ class OAuth2Session final : public AuthSession,
         return std::nullopt;
       }
     }
-    try {
+    auto refresh = [&]() -> Result<std::optional<std::chrono::milliseconds>> {
       std::string token;
       std::string issued_token_type;
       {
@@ -345,11 +345,8 @@ class OAuth2Session final : public AuthSession,
         UpdateTokenState(response, expiration);
       }
       return CalculateRefreshDelay();
-    } catch (const std::exception& e) {
-      return UnknownError("OAuth2 token refresh threw: {}", e.what());
-    } catch (...) {
-      return UnknownError("OAuth2 token refresh threw a non-standard exception");
-    }
+    };
+    return ::iceberg::internal::CatchExceptions("OAuth2 token refresh threw", refresh);
   }
 
   static constexpr int kMaxSubmissionRetries = 5;

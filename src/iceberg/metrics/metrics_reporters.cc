@@ -19,9 +19,11 @@
 
 #include "iceberg/metrics/metrics_reporters.h"
 
-#include <exception>
+#include <format>
 #include <mutex>
 #include <shared_mutex>
+
+#include "iceberg/util/error_util_internal.h"
 
 namespace iceberg {
 
@@ -80,18 +82,10 @@ CompositeMetricsReporter::CompositeMetricsReporter(
 Status CompositeMetricsReporter::Report(const MetricsReport& report) {
   Status result;
   for (const auto& reporter : reporters_) {
-    try {
-      if (auto s = reporter->Report(report); !s && result.has_value()) {
-        result = std::move(s);
-      }
-    } catch (const std::exception& ex) {
-      if (result.has_value()) {
-        result = InvalidArgument("Metrics reporter failed: {}", ex.what());
-      }
-    } catch (...) {
-      if (result.has_value()) {
-        result = InvalidArgument("Metrics reporter failed with unknown exception");
-      }
+    auto status = internal::CatchExceptions<ErrorKind::kInvalidArgument>(
+        "Metrics reporter failed", [&] { return reporter->Report(report); });
+    if (!status && result.has_value()) {
+      result = std::move(status);
     }
   }
   return result;
@@ -134,7 +128,7 @@ Result<std::unique_ptr<MetricsReporter>> MetricsReporters::Load(
     factory = it->second;
   }
 
-  try {
+  auto load = [&]() -> Result<std::unique_ptr<MetricsReporter>> {
     ICEBERG_ASSIGN_OR_RAISE(auto reporter, factory(properties));
     if (!reporter) {
       return InvalidArgument("Metrics reporter factory for '{}' returned null",
@@ -142,13 +136,9 @@ Result<std::unique_ptr<MetricsReporter>> MetricsReporters::Load(
     }
     ICEBERG_RETURN_UNEXPECTED(reporter->Initialize(properties));
     return reporter;
-  } catch (const std::exception& ex) {
-    return InvalidArgument("Metrics reporter factory for '{}' failed: {}", reporter_type,
-                           ex.what());
-  } catch (...) {
-    return InvalidArgument(
-        "Metrics reporter factory for '{}' failed with unknown exception", reporter_type);
-  }
+  };
+  return internal::CatchExceptions<ErrorKind::kInvalidArgument>(
+      std::format("Metrics reporter factory for '{}' failed", reporter_type), load);
 }
 
 std::shared_ptr<MetricsReporter> MetricsReporters::Combine(

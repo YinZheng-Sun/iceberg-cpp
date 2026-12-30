@@ -46,6 +46,7 @@
 #include "iceberg/nanoarrow_status_internal.h"
 #include "iceberg/schema.h"
 #include "iceberg/schema_internal.h"
+#include "iceberg/util/error_util_internal.h"
 #include "iceberg/util/executor.h"
 #include "iceberg/util/macros.h"
 
@@ -284,14 +285,10 @@ class ParallelScan : public std::enable_shared_from_this<ParallelScan> {
         }
         workers_[index]->state = WorkerState::kScheduled;
       }
-      try {
-        status = executor_.Submit(ExecutorTask(
+      status = CatchExceptions("Failed to submit parallel scan worker", [&] {
+        return executor_.Submit(ExecutorTask(
             [self = shared_from_this(), index] { self->WorkerMain(index); }));
-      } catch (const std::exception& e) {
-        status = UnknownError("Failed to submit parallel scan worker: {}", e.what());
-      } catch (...) {
-        status = UnknownError("Failed to submit parallel scan worker");
-      }
+      });
       if (!status.has_value()) {
         Stop(WithContext(status.error(), "Failed to submit parallel scan worker"));
         break;
@@ -427,14 +424,8 @@ class ParallelScan : public std::enable_shared_from_this<ParallelScan> {
       planning_in_progress_ = true;
     }
 
-    Result<std::optional<std::shared_ptr<FileScanTaskGroup>>> next = std::nullopt;
-    try {
-      next = groups_->Next();
-    } catch (const std::exception& e) {
-      next = UnknownError("Planning task groups failed: {}", e.what());
-    } catch (...) {
-      next = UnknownError("Planning task groups failed with an unknown exception");
-    }
+    auto next = CatchExceptions("Planning task groups failed",
+                                [this] { return groups_->Next(); });
     const bool finished = !next.has_value() || !next->has_value();
     if (finished) {
       groups_.reset();
